@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { Command } from 'commander';
+import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { glob } from 'glob';
 import path from 'path';
 import fs from 'fs';
@@ -28,13 +29,14 @@ export class CdnUploader {
   }
 
   async uploadDirectory(directory: string): Promise<{ files: string[]; urls: { [key: string]: string }; baseUrl: string; gitUrl: string }> {
-    const absolutePath = path.resolve(directory);
-    if (!fs.existsSync(absolutePath)) {
-      throw new Error('指定的目录不存在：' + absolutePath);
+    const input = path.resolve(directory);
+    const stat = await fs.promises.lstat(input);
+    if (!stat.isFile() && !stat.isDirectory()) throw new Error('请选择普通文件或目录');
+    if (stat.isFile() && (this.options.pattern || this.options.exclude || this.options.force)) {
+      throw new Error('单文件上传不支持 --pattern、--exclude 或 --force');
     }
-
-    const pattern = this.options.pattern || '**/*';
-    const files = await glob(pattern, {
+    const absolutePath = stat.isFile() ? path.dirname(input) : input;
+    const files = stat.isFile() ? [path.basename(input)] : await glob(this.options.pattern || '**/*', {
       cwd: absolutePath,
       ignore: this.options.exclude ? this.options.exclude.split(',') : [],
       nodir: true
@@ -51,7 +53,7 @@ export class CdnUploader {
     const gitUrl = `https://github.com/${this.options.repo}/tree/${branch}`;
 
     files.forEach(file => {
-      urls[file] = baseUrl + file;
+      urls[file] = baseUrl + file.split('/').map(encodeURIComponent).join('/');
     });
 
     return { files, urls, baseUrl, gitUrl };
@@ -463,63 +465,62 @@ export class CdnUploader {
   }
 }
 
-// 命令行入口
-const program = new Command();
+// 文件格式为版本标记、12 字节随机 nonce、密文和 16 字节认证标签。
+const header = Buffer.from('CDNU1');
 
-program
-  .name('cdnuploader')
-  .description('基于 GitHub 管理，上传文件到 jsdelivr CDN')
-  .version('1.0.0');
-
-// 上传命令
-program
-  .command('upload')
-  .alias('up')
-  .description('上传文件到 GitHub 仓库')
-  .argument('[directory]', '指定要上传的目录路径，默认为当前目录')
-  .requiredOption('-t, --token <token>', 'GitHub personal access token（必选）')
-  .option('-p, --pattern <pattern>', '文件匹配模式，例如："**/*.js"')
-  .option('-e, --exclude <pattern>', '要排除的文件模式，例如：*.txt,*.log,temp/**')
-  .option('-r, --repo <repo>', 'GitHub 仓库 (格式: 用户名/仓库名)')
-  .option('--prefix <prefix>', '文件路径前缀')
-  .option('-b, --branch <branch>', '指定上传的目标分支，不指定则创建新分支')
-  .option('-f, --force', '启用强制覆盖，当指定prefix时仅删除prefix目录内容，否则删除整个分支')
-  .action(async (directory: string = '.', options: UploadOptions) => {
-    try {
-      const uploader = new CdnUploader(options);
-      const result = await uploader.uploadDirectory(path.resolve(directory));
-
-      if (result.files.length === 0) {
-        console.log('没有找到匹配的文件');
-        return;
-      }
-
-      console.log('即将上传以下文件');
-      result.files.forEach(file => {
-        console.log(`- ${file}`);
-      });
-
-      // 显示上传结果
-      console.log('\n上传完成！以下是文件访问信息：');
-
-      console.log(`上传分支: ${result.gitUrl}`);
-
-      console.log('----------------------------------------');
-      console.log(`路径前缀：${options.prefix ? options.prefix : '(无)'}`);
-      console.log(`基础访问路径：${result.baseUrl}`);
-
-      console.log('\n文件访问列表：');
-      for (const [file, url] of Object.entries(result.urls)) {
-        console.log(`\n文件路径：${file}`);
-        console.log(`访问地址：${url}`);
-      }
-      console.log('\n----------------------------------------');
-
-    } catch (error) {
-      console.error('发生错误：', error);
-      process.exit(1);
+export async function transformFile(mode: 'encrypt' | 'decrypt', input: string, output: string, keyFile: string) {
+  const key = await fs.promises.readFile(keyFile);
+  if (key.length !== 32) throw new Error('需要 32 字节随机二进制密钥');
+  const data = await fs.promises.readFile(input);
+  let result: Buffer;
+  if (mode === 'encrypt') {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(header);
+    result = Buffer.concat([header, iv, cipher.update(data), cipher.final(), cipher.getAuthTag()]);
+  } else {
+    const start = header.length + 12;
+    if (data.length < start + 16 || !data.subarray(0, header.length).equals(header)) {
+      throw new Error('无效的加密文件');
     }
-  });
+    const decipher = createDecipheriv('aes-256-gcm', key, data.subarray(header.length, start));
+    decipher.setAAD(header);
+    decipher.setAuthTag(data.subarray(-16));
+    result = Buffer.concat([decipher.update(data.subarray(start, -16)), decipher.final()]);
+  }
+  await fs.promises.writeFile(output, result, { flag: 'wx', mode: 0o600 });
+}
+
+const program = new Command();
+program.name('cdnuploader').description('管理 GitHub CDN 文件').version('1.1.1');
+program.enablePositionalOptions();
+
+function registerUpload(command: Command) {
+  command
+    .argument('[source]', '指定要上传的文件或目录，默认为当前目录')
+    .option('-t, --token <token>', 'GitHub personal access token，默认读取 GITHUB_TOKEN')
+    .option('-p, --pattern <pattern>', '文件匹配模式，例如："**/*.js"')
+    .option('-e, --exclude <pattern>', '要排除的文件模式，例如：*.txt,*.log,temp/**')
+    .option('-r, --repo <repo>', 'GitHub 仓库 (格式: 用户名/仓库名)')
+    .option('--prefix <prefix>', '文件路径前缀')
+    .option('-b, --branch <branch>', '指定上传的目标分支，不指定则创建新分支')
+    .option('-f, --force', '启用强制覆盖，当指定prefix时仅删除prefix目录内容，否则删除整个分支')
+    .action(async (source: string = '.', options: UploadOptions) => {
+      const uploader = new CdnUploader({ ...options, token: options.token || process.env.GITHUB_TOKEN });
+      const result = await uploader.uploadDirectory(source);
+      if (!result.files.length) return console.log('没有找到匹配的文件');
+      console.log('上传分支', result.gitUrl);
+      for (const [name, url] of Object.entries(result.urls)) console.log(name, url);
+    });
+}
+
+registerUpload(program);
+registerUpload(program.command('upload').alias('up').description('上传单个文件或目录'));
+for (const mode of ['encrypt', 'decrypt'] as const) {
+  program.command(mode).argument('<input>').argument('<output>')
+    .requiredOption('--key-file <path>', '32 字节二进制密钥文件')
+    .action((input, output, options) => transformFile(mode, input, output, options.keyFile));
+}
 
 // 删除文件命令
 program
@@ -545,54 +546,9 @@ program
     }
   });
 
-// 为了保持向后兼容，默认命令仍然是上传
-program
-  .argument('[directory]', '指定要上传的目录路径，默认为当前目录')
-  .requiredOption('-t, --token <token>', 'GitHub personal access token（必选）')
-  .option('-p, --pattern <pattern>', '文件匹配模式，例如："**/*.js"')
-  .option('-e, --exclude <pattern>', '要排除的文件模式，例如：*.txt,*.log,temp/**')
-  .option('-r, --repo <repo>', 'GitHub 仓库 (格式: 用户名/仓库名)')
-  .option('--prefix <prefix>', '文件路径前缀')
-  .option('-b, --branch <branch>', '指定上传的目标分支，不指定则创建新分支')
-  .option('-f, --force', '启用强制覆盖，当指定prefix时仅删除prefix目录内容，否则删除整个分支')
-  .action(async (directory: string = '.', options: UploadOptions) => {
-    try {
-      const uploader = new CdnUploader(options);
-      const result = await uploader.uploadDirectory(path.resolve(directory));
-
-      if (result.files.length === 0) {
-        console.log('没有找到匹配的文件');
-        return;
-      }
-
-      console.log('即将上传以下文件');
-      result.files.forEach(file => {
-        console.log(`- ${file}`);
-      });
-
-      // 显示上传结果
-      console.log('\n上传完成！以下是文件访问信息：');
-
-      console.log(`上传分支: ${result.gitUrl}`);
-
-      console.log('----------------------------------------');
-      console.log(`路径前缀：${options.prefix ? options.prefix : '(无)'}`);
-      console.log(`基础访问路径：${result.baseUrl}`);
-
-      console.log('\n文件访问列表：');
-      for (const [file, url] of Object.entries(result.urls)) {
-        console.log(`\n文件路径：${file}`);
-        console.log(`访问地址：${url}`);
-      }
-      console.log('\n----------------------------------------');
-
-    } catch (error) {
-      console.error('发生错误：', error);
-      process.exit(1);
-    }
-  });
-
-// 仅在作为命令行工具运行时执行
 if (require.main === module) {
-  program.parse();
+  program.parseAsync().catch((error: Error) => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
 }
