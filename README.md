@@ -10,6 +10,22 @@ npm install -g github-cdn-uploader
 
 ## 使用方法
 
+### 单文件和加密文件
+
+上传可指定一个普通文件，也可以继续传目录。单文件按原文件名上传，不接受 `--force`、`--pattern` 或 `--exclude`。上传时可从环境变量 `GITHUB_TOKEN` 读取令牌。
+
+加密、解密在本地完成，无需联网。每次加密使用独立的随机 nonce 和 AES-256-GCM。密钥必须是 32 字节的随机二进制文件。请将密钥保存在上传目录之外并单独备份。以下命令在私有目录内执行，上传步骤仅选择密文。
+
+```sh
+umask 077
+(set -C; openssl rand 32 > ./key.bin)
+cdnuploader encrypt ./example.pdf ./example.enc --key-file ./key.bin
+cdnuploader upload ./example.enc -r user/repo -b cdn-assets
+cdnuploader decrypt ./example.enc ./restored.pdf --key-file ./key.bin
+```
+
+仅在首次生成密钥时运行随机密钥命令，切勿覆盖已有密钥。文件内容一次性读入内存，适用于小文件。输出路径必须不存在。公开仓库中的文件名、大小和提交记录仍然可见。
+
 ### 基本用法示例
 
 ```js
